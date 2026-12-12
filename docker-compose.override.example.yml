@@ -1,0 +1,25 @@
+# 本机部署覆盖示例（自托管用，可选）
+#
+# 用法：复制成 docker-compose.override.yml（docker compose 会自动叠加），
+#       然后用 `docker compose up -d` 启动。不需要时删掉即可。
+#
+# 只包含仓库默认 compose 里没有、但长期自托管值得开的东西：
+# 启动前把 yt-dlp 升到最新版。
+#
+# 背景：YouTube 换播放器/签名后，镜像内置的 yt-dlp 会旧到解不出流，表现为
+#   "Requested format is not available" / "Only images are available"，
+# 而这一层与业务代码无关，跟着镜像发版节奏走就会被拖住。
+# 代价：每次容器启动多一次 pip 联网（几十秒），离线环境下会走 `|| echo` 分支并继续启动。
+#
+# 如果上游后来在镜像里内置了自动升级，或改用 pinch 的 nightly 构建，可以整段删掉。
+services:
+  y2a-auto:
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        echo "[entrypoint] 检查 yt-dlp 更新..."
+        python -m pip install --user -q -U "yt-dlp[default]" || echo "[entrypoint] 升级失败，继续使用镜像内置版本"
+        echo "[entrypoint] 当前 yt-dlp 版本："
+        python -m yt_dlp --version 2>/dev/null || true
+        exec docker-entrypoint.sh python app.py
