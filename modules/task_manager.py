@@ -1491,6 +1491,21 @@ def init_db():
             logger.info("数据库升级：添加bilibili_upload_response字段")
             conn.commit()
 
+        if 'source' not in columns:
+            cursor.execute("ALTER TABLE tasks ADD COLUMN source TEXT DEFAULT 'manual'")
+            logger.info("数据库升级：添加source字段（manual=手工导入 / monitor=监控产出）")
+            conn.commit()
+
+        if 'started_at' not in columns:
+            cursor.execute("ALTER TABLE tasks ADD COLUMN started_at TEXT")
+            logger.info("数据库升级：添加started_at字段（手工任务启动限流用）")
+            conn.commit()
+
+        if 'uploaded_at' not in columns:
+            cursor.execute("ALTER TABLE tasks ADD COLUMN uploaded_at TEXT")
+            logger.info("数据库升级：添加uploaded_at字段（手工任务上传限流用）")
+            conn.commit()
+
         if 'recommended_partition_id_acfun' not in columns:
             cursor.execute("ALTER TABLE tasks ADD COLUMN recommended_partition_id_acfun TEXT")
             logger.info("数据库升级：添加recommended_partition_id_acfun字段")
@@ -1708,7 +1723,74 @@ def get_db_connection():
         logger.debug(f"设置SQLite连接参数失败，将使用默认参数: {e}")
     return conn
 
-def add_task(youtube_url, upload_target=None):
+# ============================================================
+# 手工任务限流（Telegram / 首页合集 / 单个链接导入）
+# 监控任务 source='monitor'（历史搬运、最新跟进）有自己的产出节奏，不受这里限制。
+# ============================================================
+MANUAL_THROTTLE_WINDOW_MINUTES = 60
+
+
+def manual_quota_wait_seconds(kind: str, limit: int,
+                              window_minutes: int = MANUAL_THROTTLE_WINDOW_MINUTES) -> int:
+    """滚动窗口内手工任务是否超出配额，返回还需等待的秒数（0 = 可以立即执行）。
+
+    kind='started'：限制任务启动（也就是下载）频率
+    kind='uploaded'：限制上传频率
+    只统计 COALESCE(source,'manual') != 'monitor' 的任务。
+    """
+    if limit is None or int(limit) <= 0:
+        return 0
+    column = 'started_at' if kind == 'started' else 'uploaded_at'
+    try:
+        conn = get_db_connection()
+        try:
+            rows = conn.execute(
+                f"SELECT {column} FROM tasks "
+                f"WHERE {column} IS NOT NULL AND COALESCE(source, 'manual') != 'monitor' "
+                f"ORDER BY {column} DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"手工任务限流统计失败，按不限流处理: {e}")
+        return 0
+    if len(rows) < int(limit):
+        return 0
+    oldest = rows[-1][0]
+    try:
+        ts = datetime.strptime(str(oldest), '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
+    except Exception:
+        return 0
+    ready_at = ts + timedelta(minutes=int(window_minutes))
+    wait = (ready_at - datetime.now(timezone.utc)).total_seconds()
+    return max(0, int(wait) + 1)
+
+
+def _touch_task_time(task_id, column: str):
+    """写入 tasks 表的时间戳字段（started_at / uploaded_at）。"""
+    if column not in ('started_at', 'uploaded_at'):
+        return
+    try:
+        conn = get_db_connection()
+        try:
+            conn.execute(f"UPDATE tasks SET {column} = datetime('now') WHERE id = ?", (task_id,))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"记录任务 {column} 失败: {e}")
+
+
+def mark_task_started(task_id):
+    _touch_task_time(task_id, 'started_at')
+
+
+def mark_upload_started(task_id):
+    _touch_task_time(task_id, 'uploaded_at')
+
+
+def add_task(youtube_url, upload_target=None, source='manual'):
     """
     添加新任务到数据库
     
@@ -1732,8 +1814,8 @@ def add_task(youtube_url, upload_target=None):
             except Exception:
                 normalized_target = UPLOAD_TARGET_ACFUN
         conn.execute(
-            'INSERT INTO tasks (id, youtube_url, upload_target, status) VALUES (?, ?, ?, ?)',
-            (task_id, youtube_url, normalized_target, TASK_STATES['PENDING'])
+            'INSERT INTO tasks (id, youtube_url, upload_target, status, source) VALUES (?, ?, ?, ?, ?)',
+            (task_id, youtube_url, normalized_target, TASK_STATES['PENDING'], str(source or 'manual'))
         )
         conn.commit()
         logger.info(f"新任务添加成功, ID: {task_id}, URL: {youtube_url}, 平台: {normalized_target}")
@@ -2747,6 +2829,20 @@ class TaskProcessor:
                     logger.warning(f"任务 {task_id} 状态为 {task['status']}，不能调度")
                     return None
 
+                # 手工任务启动/下载限流：滚动 1 小时最多 MANUAL_MAX_TASKS_PER_HOUR 个
+                if str(task.get('source') or 'manual') != 'monitor':
+                    start_wait = manual_quota_wait_seconds(
+                        'started',
+                        _as_int(self.config.get('MANUAL_MAX_TASKS_PER_HOUR', 2), 2, minimum=0),
+                    )
+                    if start_wait > 0:
+                        # 不在这里注册重试任务：几百条的合集会变成几百个定时器反复空转。
+                        # 30 秒一轮的 pending 扫描会在配额释放后自动把它捞起来。
+                        logger.info(
+                            f"手工任务达到每小时启动上限，{start_wait}s 后再调度: {task_id[:8]}..."
+                        )
+                        return queued_job_id
+
                 global task_semaphore
                 if task_semaphore is None:
                     init_task_semaphore(self._current_max_concurrent_tasks)
@@ -2761,6 +2857,8 @@ class TaskProcessor:
                         f"任务 {task_id} 当前达到并发上限，保留原状态等待后续调度，不再创建等待线程"
                     )
                     return queued_job_id
+
+                mark_task_started(task_id)
 
                 import threading
                 release_slot_on_failure = True
@@ -3149,6 +3247,24 @@ class TaskProcessor:
             
             # 按创建时间排序，启动最早的pending任务
             pending_tasks.sort(key=lambda x: x['created_at'])
+
+            # 手工任务达到每小时启动上限时跳过它们，别把监控任务的执行位一起堵住
+            manual_start_wait = manual_quota_wait_seconds(
+                'started', _as_int(self.config.get('MANUAL_MAX_TASKS_PER_HOUR', 2), 2, minimum=0)
+            )
+            if manual_start_wait > 0:
+                monitor_only = [t for t in pending_tasks if str(t.get('source') or 'manual') == 'monitor']
+                if not monitor_only:
+                    # 每 5 分钟最多提示一次，避免 pending 扫描（30s 一轮）刷屏
+                    now_ts = time.time()
+                    if now_ts - getattr(self, '_last_manual_throttle_log', 0) > 300:
+                        self._last_manual_throttle_log = now_ts
+                        logger.info(
+                            f"手工任务已达每小时启动上限（{manual_start_wait}s 后释放），本轮不启动新任务"
+                        )
+                    return
+                pending_tasks = monitor_only
+
             next_task = pending_tasks[0]
             
             logger.info(f"发现pending任务，准备启动: {next_task['id'][:8]}... ({next_task.get('youtube_url', 'Unknown URL')[-30:]})")
@@ -9396,10 +9512,33 @@ class TaskProcessor:
         task_logger.info("等待获取上传锁...")
         try:
             assert upload_semaphore is not None, "upload_semaphore 应该已经初始化"
-            with upload_semaphore:
-                task_logger.info("获得上传锁，开始上传到 Bilibili")
-                self._do_upload_to_bilibili(task_id, task_logger, subtitle_prepared=subtitle_prepared)
-                task_logger.info("释放上传锁")
+            # 手工任务上传限流：滚动 1 小时最多 MANUAL_MAX_UPLOADS_PER_HOUR 条。
+            # 配额等待放在拿锁之前，避免占着上传锁把监控任务一起堵住。
+            warned_quota = False
+            while True:
+                quota_wait = self._manual_upload_wait_seconds(task_id)
+                if quota_wait > 0:
+                    if not warned_quota:
+                        task_logger.info(
+                            f"手工任务上传限流：每小时最多 {self._manual_upload_limit()} 条，"
+                            f"等待 {quota_wait}s 后再上传"
+                        )
+                        warned_quota = True
+                    time.sleep(min(max(quota_wait, 5), 60))
+                    continue
+                if not upload_semaphore.acquire(timeout=5):
+                    continue
+                try:
+                    # 等锁期间可能已有别的任务上传过，拿到锁后再确认一次配额
+                    if self._manual_upload_wait_seconds(task_id) > 0:
+                        continue
+                    mark_upload_started(task_id)
+                    task_logger.info("获得上传锁，开始上传到 Bilibili")
+                    self._do_upload_to_bilibili(task_id, task_logger, subtitle_prepared=subtitle_prepared)
+                    task_logger.info("释放上传锁")
+                    break
+                finally:
+                    upload_semaphore.release()
         except Exception as e:
             task_logger.error(f"获取或使用上传锁时出错: {e}")
             import traceback
@@ -9644,28 +9783,74 @@ class TaskProcessor:
             
             cancel_event = get_task_cancel_event(task_id)
             # 上传视频
-            success, result = uploader.upload_video(
-                video_file_path=video_path,
-                cover_file_path=cover_path,
-                title=title,
-                description=description,
-                tags=tags,
-                partition_id=partition_id,
-                original_url=original_url,
-                original_uploader=original_uploader,
-                original_upload_date=original_upload_date,
-                upload_append_repost_notice=bool(self.config.get('UPLOAD_APPEND_REPOST_NOTICE', True)),
-                task_id=task_id,
-                cover_mode=cover_mode,
-                cancel_event=cancel_event
-            )
-            
-            if success:
-                task_logger.info(f"视频上传成功: {result}")
+            upload_parts = self._prepare_upload_parts(task_id, video_path, task_logger)
+            total_parts = len(upload_parts)
+            if total_parts > 1:
+                task_logger.info(f"投稿将分 {total_parts} 次提交（每段一条稿件）")
+
+            try:
+                from modules.acfun_uploader import ACFUN_TITLE_LIMIT
+            except Exception:
+                ACFUN_TITLE_LIMIT = 50
+
+            part_results = []
+            failed_message = None
+            for part_path, part_index, part_total in upload_parts:
+                if cancel_event is not None and cancel_event.is_set():
+                    failed_message = "任务已取消"
+                    break
+                previous = self._upload_part_done(video_path, 'acfun', part_index) if part_total > 1 else None
+                if previous:
+                    task_logger.info(f"第 {part_index}/{part_total} 段此前已上传成功，跳过")
+                    part_results.append({'part': part_index, 'total': part_total, 'result': previous})
+                    continue
+                if part_total > 1:
+                    part_title = self._build_part_title(title, part_index, part_total, ACFUN_TITLE_LIMIT)
+                    part_desc = self._build_part_description(description, part_index, part_total)
+                    task_logger.info(f"开始上传第 {part_index}/{part_total} 段: {os.path.basename(part_path)}")
+                else:
+                    part_title, part_desc = title, description
+
+                success, result = uploader.upload_video(
+                    video_file_path=part_path,
+                    cover_file_path=cover_path,
+                    title=part_title,
+                    description=part_desc,
+                    tags=tags,
+                    partition_id=partition_id,
+                    original_url=original_url,
+                    original_uploader=original_uploader,
+                    original_upload_date=original_upload_date,
+                    upload_append_repost_notice=bool(self.config.get('UPLOAD_APPEND_REPOST_NOTICE', True)),
+                    task_id=task_id,
+                    cover_mode=cover_mode,
+                    cancel_event=cancel_event
+                )
+                if success:
+                    task_logger.info(f"视频上传成功（第 {part_index}/{part_total} 段）: {result}")
+                    if part_total > 1:
+                        self._mark_upload_part_done(video_path, 'acfun', part_index, result)
+                    part_results.append({'part': part_index, 'total': part_total, 'result': result})
+                    continue
+                failed_message = (
+                    f"第 {part_index}/{part_total} 段上传失败: {result}"
+                    if part_total > 1 else f"上传失败: {result}"
+                )
+                task_logger.error(failed_message)
+                break
+
+            if failed_message:
+                update_task(
+                    task_id,
+                    status=TASK_STATES['FAILED'],
+                    error_message=failed_message
+                )
+            else:
+                aggregated = self._aggregate_part_results('acfun', part_results)
                 update_task(
                     task_id,
                     status=TASK_STATES['COMPLETED'],
-                    acfun_upload_response=json.dumps(result, ensure_ascii=False)
+                    acfun_upload_response=json.dumps(aggregated, ensure_ascii=False)
                 )
                 # 单平台(AcFun)上传成功后立即删除本地文件，腾出磁盘空间，
                 # 避免大视频长期占用磁盘导致后续任务因 No space left on device 失败。
@@ -9681,13 +9866,6 @@ class TaskProcessor:
                             task_logger.warning(f"AcFun 上传完成，但本地文件删除失败，请手动清理: {task_id}")
                 except Exception as _e:
                     task_logger.warning(f"上传后删除本地文件失败（不影响已完成的 AcFun 上传）: {_e}")
-            else:
-                task_logger.error(f"视频上传失败: {result}")
-                update_task(
-                    task_id,
-                    status=TASK_STATES['FAILED'],
-                    error_message=f"上传失败: {result}"
-                )
         except Exception as e:
             task_logger.error(f"上传过程中发生异常: {str(e)}")
             import traceback
@@ -9697,6 +9875,169 @@ class TaskProcessor:
                 status=TASK_STATES['FAILED'],
                 error_message=f"上传异常: {str(e)}"
             )
+
+    def _manual_upload_limit(self) -> int:
+        return _as_int(self.config.get('MANUAL_MAX_UPLOADS_PER_HOUR', 2), 2, minimum=0)
+
+    def _manual_upload_wait_seconds(self, task_id) -> int:
+        """手工任务离下一次允许上传还要等多少秒（监控任务恒为 0）。"""
+        try:
+            task = get_task(task_id) or {}
+        except Exception:
+            return 0
+        if str(task.get('source') or 'manual') == 'monitor':
+            return 0
+        return manual_quota_wait_seconds('uploaded', self._manual_upload_limit())
+
+    # ============================================================
+    # 超长视频分段投稿
+    # B 站单稿限制：时长 ≤ 10 小时、单文件 ≤ 8GB。超过时按等时长切成若干段，
+    # 每段作为一条独立稿件提交（标题追加（i/n）后缀，简介首行注明分段信息）。
+    # 分段文件与上传进度记在任务下载目录的 .upload_split_state.json：
+    # 上传失败重试时复用已切好的分段、跳过已成功的分段，避免重复投稿。
+    # ============================================================
+    UPLOAD_SPLIT_STATE_FILENAME = '.upload_split_state.json'
+
+    def _upload_split_limits(self):
+        enabled = _as_bool(self.config.get('UPLOAD_SPLIT_LONG_VIDEO', True))
+        try:
+            max_hours = float(self.config.get('UPLOAD_SPLIT_MAX_HOURS', 9.95) or 0)
+        except (TypeError, ValueError):
+            max_hours = 9.95
+        if max_hours <= 0:
+            enabled = False
+        return enabled, max_hours
+
+    def _upload_split_state_path(self, video_path):
+        return os.path.join(os.path.dirname(video_path), self.UPLOAD_SPLIT_STATE_FILENAME)
+
+    def _load_upload_split_state(self, video_path):
+        path = self._upload_split_state_path(video_path)
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_upload_split_state(self, video_path, state):
+        path = self._upload_split_state_path(video_path)
+        tmp_path = path + '.tmp'
+        try:
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, path)
+        except Exception as exc:
+            logger.warning(f"保存分段上传状态失败: {exc}")
+
+    def _prepare_upload_parts(self, task_id, video_path, task_logger):
+        """按配置把超长视频切成多段，返回 [(路径, 序号, 总段数)]。"""
+        if not video_path or not os.path.exists(video_path):
+            return [(video_path, 1, 1)]
+        enabled, max_hours = self._upload_split_limits()
+        if not enabled:
+            return [(video_path, 1, 1)]
+        max_seconds = int(max_hours * 3600)
+        duration = self._get_video_duration(video_path, task_logger) or 0
+        if not duration or duration <= max_seconds:
+            return [(video_path, 1, 1)]
+
+        try:
+            stat = os.stat(video_path)
+            source_key = f"{stat.st_size}:{int(stat.st_mtime)}"
+        except OSError:
+            source_key = ''
+
+        state = self._load_upload_split_state(video_path)
+        cached = state.get('split') if isinstance(state.get('split'), dict) else {}
+        cached_paths = cached.get('parts') if isinstance(cached.get('parts'), list) else []
+        if (
+            cached.get('source_key') == source_key
+            and cached.get('max_seconds') == max_seconds
+            and len(cached_paths) >= 2
+            and all(isinstance(p, str) and os.path.exists(p) for p in cached_paths)
+        ):
+            task_logger.info(f"复用已有分段文件（{len(cached_paths)} 段），跳过重新切割")
+            return [(p, i + 1, len(cached_paths)) for i, p in enumerate(cached_paths)]
+
+        task_logger.info(
+            f"视频时长 {duration / 3600:.2f} 小时，超过单稿上限 {max_hours:.2f} 小时，开始分段切割..."
+        )
+        try:
+            from modules.video_splitter import split_video
+        except Exception as exc:
+            task_logger.error(f"分段模块加载失败，回退整段上传: {exc}")
+            return [(video_path, 1, 1)]
+
+        pieces = split_video(video_path, max_seconds, logger=task_logger)
+        if len(pieces) < 2:
+            task_logger.warning("分段失败或不足 2 段，回退为整段上传")
+            return [(video_path, 1, 1)]
+
+        paths = [p['path'] for p in pieces]
+        state['split'] = {
+            'source_key': source_key,
+            'max_seconds': max_seconds,
+            'part_count': len(paths),
+            'parts': paths,
+        }
+        self._save_upload_split_state(video_path, state)
+        task_logger.info(f"分段完成，共 {len(paths)} 段，投稿时将分成 {len(paths)} 次提交")
+        return [(p, i + 1, len(paths)) for i, p in enumerate(paths)]
+
+    @staticmethod
+    def _build_part_title(base_title, index, total, limit):
+        suffix = f"（{index}/{total}）"
+        base = str(base_title or '').strip()
+        max_len = int(limit or 80)
+        if max_len <= len(suffix):
+            return suffix[-max_len:]
+        return base[: max_len - len(suffix)].rstrip() + suffix
+
+    @staticmethod
+    def _build_part_description(base_desc, index, total):
+        note = f"※ 原视频时长超过平台单稿上限，已分段投稿，本条为第 {index}/{total} 段。"
+        base = str(base_desc or '').strip()
+        return f"{note}\n{base}" if base else note
+
+    def _upload_part_done(self, video_path, platform, index):
+        state = self._load_upload_split_state(video_path)
+        platform_state = state.get(platform) if isinstance(state.get(platform), dict) else {}
+        done = platform_state.get('done') if isinstance(platform_state.get('done'), dict) else {}
+        return done.get(str(index))
+
+    def _mark_upload_part_done(self, video_path, platform, index, result):
+        state = self._load_upload_split_state(video_path)
+        platform_state = state.get(platform)
+        if not isinstance(platform_state, dict):
+            platform_state = {}
+        done = platform_state.get('done')
+        if not isinstance(done, dict):
+            done = {}
+        done[str(index)] = result
+        platform_state['done'] = done
+        state[platform] = platform_state
+        self._save_upload_split_state(video_path, state)
+
+    @staticmethod
+    def _aggregate_part_results(platform, part_results):
+        """把多段上传结果合成一条 upload_response；单段时保持原来的结果结构。"""
+        if not part_results:
+            return {}
+        if len(part_results) == 1 and int(part_results[0].get('total') or 1) <= 1:
+            return part_results[0].get('result') or {}
+        key = 'ac_number' if platform == 'acfun' else 'bvid'
+        list_key = 'ac_numbers' if platform == 'acfun' else 'bvids'
+        payload = {'split': True, 'part_count': len(part_results)}
+        first = part_results[0].get('result') or {}
+        if isinstance(first, dict) and first.get(key):
+            payload[key] = first.get(key)
+        payload[list_key] = [
+            (item.get('result') or {}).get(key) if isinstance(item.get('result'), dict) else None
+            for item in part_results
+        ]
+        payload['parts'] = part_results
+        return payload
 
     def _do_upload_to_bilibili(self, task_id, task_logger, subtitle_prepared=False):
         """实际执行上传到 Bilibili 的逻辑"""
@@ -9919,26 +10260,77 @@ class TaskProcessor:
                 last_progress_text = normalized_text
                 update_task(task_id, upload_progress=normalized_text, silent=True)
 
-            success, result = uploader.upload_video(
-                video_file_path=video_path,
-                cover_file_path=cover_path,
-                title=title,
-                description=description,
-                tags=tags,
-                partition_id=partition_id,
-                youtube_url=original_url,
-                task_id=task_id,
-                progress_callback=_on_progress,
-                title_limit=effective_limits['title_limit'],
-                description_limit=effective_limits['description_limit'],
-            )
+            upload_parts = self._prepare_upload_parts(task_id, video_path, task_logger)
+            total_parts = len(upload_parts)
+            if total_parts > 1:
+                task_logger.info(f"投稿将分 {total_parts} 次提交（每段一条稿件）")
 
-            if success:
-                task_logger.info(f"bilibili上传成功: {result}")
+            part_results = []
+            failed_message = None
+            for part_path, part_index, part_total in upload_parts:
+                previous = self._upload_part_done(video_path, 'bilibili', part_index) if part_total > 1 else None
+                if previous:
+                    task_logger.info(f"第 {part_index}/{part_total} 段此前已上传成功，跳过")
+                    part_results.append({'part': part_index, 'total': part_total, 'result': previous})
+                    continue
+                if part_total > 1:
+                    part_title = self._build_part_title(title, part_index, part_total, effective_limits['title_limit'])
+                    part_desc = self._build_part_description(description, part_index, part_total)
+                    task_logger.info(f"开始上传第 {part_index}/{part_total} 段: {os.path.basename(part_path)}")
+                else:
+                    part_title, part_desc = title, description
+
+                def _on_part_progress(progress_text, _index=part_index, _total=part_total):
+                    normalized_text = _normalize_progress_text(progress_text)
+                    if _total <= 1:
+                        _on_progress(normalized_text)
+                        return
+                    try:
+                        percent = float(normalized_text.rstrip('%'))
+                    except Exception:
+                        percent = 0.0
+                    overall = ((_index - 1) + max(0.0, min(100.0, percent)) / 100.0) / _total * 100.0
+                    update_task(task_id, upload_progress=f"{overall:.1f}%", silent=True)
+
+                success, result = uploader.upload_video(
+                    video_file_path=part_path,
+                    cover_file_path=cover_path,
+                    title=part_title,
+                    description=part_desc,
+                    tags=tags,
+                    partition_id=partition_id,
+                    youtube_url=original_url,
+                    task_id=task_id,
+                    progress_callback=_on_part_progress,
+                    title_limit=effective_limits['title_limit'],
+                    description_limit=effective_limits['description_limit'],
+                )
+                if success:
+                    task_logger.info(f"bilibili上传成功（第 {part_index}/{part_total} 段）: {result}")
+                    if part_total > 1:
+                        self._mark_upload_part_done(video_path, 'bilibili', part_index, result)
+                    part_results.append({'part': part_index, 'total': part_total, 'result': result})
+                    continue
+                failed_message = (
+                    f"第 {part_index}/{part_total} 段上传失败: {result}"
+                    if part_total > 1 else f"上传失败: {result}"
+                )
+                task_logger.error(f"bilibili{failed_message}")
+                break
+
+            if failed_message:
+                update_task(
+                    task_id,
+                    status=TASK_STATES['FAILED'],
+                    error_message=failed_message,
+                    upload_progress=None
+                )
+            else:
+                aggregated = self._aggregate_part_results('bilibili', part_results)
                 update_task(
                     task_id,
                     status=TASK_STATES['COMPLETED'],
-                    bilibili_upload_response=json.dumps(result, ensure_ascii=False),
+                    bilibili_upload_response=json.dumps(aggregated, ensure_ascii=False),
                     upload_progress=None
                 )
                 # 上传到 B 站成功后立即删除本地文件，腾出磁盘空间，
@@ -9958,14 +10350,6 @@ class TaskProcessor:
                             task_logger.warning(f"bilibili 上传完成，但本地文件删除失败，请手动清理: {task_id}")
                 except Exception as _e:
                     task_logger.warning(f"上传后删除本地文件失败（不影响已完成的 B 站上传）: {_e}")
-            else:
-                task_logger.error(f"bilibili上传失败: {result}")
-                update_task(
-                    task_id,
-                    status=TASK_STATES['FAILED'],
-                    error_message=f"上传失败: {result}",
-                    upload_progress=None
-                )
         except Exception as e:
             task_logger.error(f"bilibili上传过程中发生异常: {str(e)}")
             import traceback

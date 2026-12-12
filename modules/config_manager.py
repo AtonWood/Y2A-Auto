@@ -296,6 +296,14 @@ DEFAULT_CONFIG = {
     # 并发控制配置
     "MAX_CONCURRENT_TASKS": 2,  # 最大并发任务数
     "MAX_CONCURRENT_UPLOADS": 1,  # 最大并发上传数
+    # 手工导入任务（Telegram / 首页合集 / 单链接）限流：滚动 1 小时内的最大条数，0=关闭。
+    # 监控产出（source='monitor'）不参与这两个配额，见 task_manager.manual_quota_wait_seconds
+    "MANUAL_MAX_TASKS_PER_HOUR": 2,  # 手工任务每小时最多启动(下载)数
+    "MANUAL_MAX_UPLOADS_PER_HOUR": 2,  # 手工任务每小时最多上传数
+    # 超长视频分段投稿：B 站单稿硬限 10 小时、8GB，超过时切成多段各投一条稿件。
+    # 单段上限默认 9.95 小时，给关键帧吸附留余量；0 或关闭开关则维持整段上传。
+    "UPLOAD_SPLIT_LONG_VIDEO": True,  # 是否自动分段超长视频
+    "UPLOAD_SPLIT_MAX_HOURS": 9.95,  # 单段时长上限（小时）
     "STUCK_TASK_CHECK_INTERVAL_SECONDS": 300,  # 自动扫描并恢复卡住任务的时间间隔（秒）
     # 视频转码相关（硬编默认输出 HEVC/H.265，CPU 保持 H.264）
     "VIDEO_ENCODER": "auto",  # auto/cpu/nvidia/intel/amd - 自动检测或指定编码器
