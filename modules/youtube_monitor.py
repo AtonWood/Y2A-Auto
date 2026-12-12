@@ -28,6 +28,39 @@ class QuotaBudgetExhausted(Exception):
     """当日跨配置 search 配额预算（或该配置公平份额）已耗尽，本轮搜索跳过。"""
 
 
+# 频道ID解析：用户可能用逗号/换行/空格/分号/竖线混排，或直接粘贴频道链接。
+# 只接受 24 位 UC 开头的合法 ID，其他片段丢弃并记警告——否则整段文本会被当成
+# 一个 channelId 发给 channels.list，YouTube 返回 HTTP 400 invalid argument。
+_CHANNEL_TOKEN_SPLIT_RE = re.compile(r'[,\s;，；、|]+')
+_CHANNEL_ID_IN_TEXT_RE = re.compile(r'(?<![A-Za-z0-9_-])(UC[A-Za-z0-9_-]{22})(?![A-Za-z0-9_-])')
+
+
+def parse_channel_ids(raw: Any) -> List[str]:
+    """把频道ID输入解析成去重后的合法频道ID列表（保持输入顺序）。"""
+    if raw is None:
+        return []
+    ids: List[str] = []
+    dropped: List[str] = []
+    for token in _CHANNEL_TOKEN_SPLIT_RE.split(str(raw)):
+        token = token.strip().strip('"\'')
+        if not token:
+            continue
+        found = _CHANNEL_ID_IN_TEXT_RE.findall(token)
+        if found:
+            ids.extend(found)
+        else:
+            dropped.append(token)
+    unique: List[str] = []
+    seen = set()
+    for cid in ids:
+        if cid not in seen:
+            seen.add(cid)
+            unique.append(cid)
+    if dropped:
+        logger.warning(f"频道列表中有 {len(dropped)} 个片段无法识别为频道ID，已忽略: {dropped[:5]}")
+    return unique
+
+
 def setup_youtube_monitor_logger():
     """设置YouTube监控专用日志"""
     logger = logging.getLogger('Y2A-Auto.YouTube-Monitor')
@@ -270,6 +303,12 @@ class YouTubeMonitor:
             # 添加当前时间段处理偏移量字段
             try:
                 cursor.execute("ALTER TABLE monitor_configs ADD COLUMN historical_offset INTEGER DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass
+
+            # 频道轮转游标：多频道配置每轮从不同频道开始抓，避免后面的频道永远被跳过
+            try:
+                cursor.execute("ALTER TABLE monitor_configs ADD COLUMN channel_rotation INTEGER DEFAULT 0")
             except sqlite3.OperationalError:
                 pass
             
@@ -994,13 +1033,14 @@ class YouTubeMonitor:
             filtered_videos = self._filter_videos(videos, config)
             logger.info(f"筛选后剩余 {len(filtered_videos)} 个视频")
             
-            # 历史搬运模式需要考虑偏移量
+            # 历史搬运模式：进度完全由 monitor_history 去重决定（每个视频只处理一次）。
+            # 不再按「全局偏移量」切开合并后的候选列表——多频道时该偏移量只是合并列表里的
+            # 位置，频道1 跑完就会把频道2/3 的候选一起切掉，并误报「历史搬运已完成」。
             if config.get('channel_mode') == 'historical':
-                current_offset = config.get('historical_offset', 0)
-                if current_offset > 0:
-                    logger.info(f"历史搬运模式，跳过前 {current_offset} 个视频")
-                    filtered_videos = filtered_videos[current_offset:]
-                    logger.info(f"应用偏移量后剩余 {len(filtered_videos)} 个视频")
+                logger.info(
+                    f"历史搬运模式：已记录 {config.get('historical_offset', 0)} 个视频，"
+                    f"本轮候选 {len(filtered_videos)} 个（已处理过的会自动跳过）"
+                )
             
             # 保存到历史记录
             added_count = 0
@@ -1070,6 +1110,8 @@ class YouTubeMonitor:
                 # 获取应用偏移量前的完整筛选结果
                 original_filtered = self._filter_videos(videos, config)
                 self._update_historical_progress(config_id, original_filtered, added_count)
+                # 顺序搬运：当前频道搬空后自动切到下一个频道（不轮转）
+                self._advance_channel_if_exhausted(config, added_count)
             
             return True, f"监控完成，处理了 {processed_count} 个新视频，添加了 {added_count} 个到任务队列{quota_note}"
             
@@ -1132,7 +1174,7 @@ class YouTubeMonitor:
             
             # 如果指定了频道，优先使用频道搜索
             if config.get('channel_ids') and config['channel_ids'].strip():
-                logger.info(f"使用频道监控模式，频道数量: {len([ch.strip() for ch in config['channel_ids'].split(',') if ch.strip()])}")
+                logger.info(f"使用频道监控模式，频道数量: {len(parse_channel_ids(config['channel_ids']))}: {parse_channel_ids(config['channel_ids'])}")
                 if published_after is not None:
                     return self._fetch_channel_videos(config, published_after, published_before)
                 else:
@@ -1270,30 +1312,67 @@ class YouTubeMonitor:
         
         return videos_response['items']
     
+    def _get_channel_rotation(self, config_id, channel_count: int) -> int:
+        """读取频道轮转起点（失败时退回 0）。"""
+        if not config_id or channel_count <= 0:
+            return 0
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                row = conn.execute(
+                    'SELECT channel_rotation FROM monitor_configs WHERE id = ?', (config_id,)
+                ).fetchone()
+            return int(row[0] or 0) % channel_count if row else 0
+        except Exception as e:
+            logger.warning(f"读取频道轮转游标失败，按 0 处理: {e}")
+            return 0
+
+    def _set_channel_rotation(self, config_id, value) -> None:
+        """写回频道轮转起点。"""
+        if not config_id:
+            return
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute(
+                    'UPDATE monitor_configs SET channel_rotation = ? WHERE id = ?', (value, config_id)
+                )
+                conn.commit()
+        except Exception as e:
+            logger.warning(f"写入频道轮转游标失败: {e}")
+
     def _fetch_channel_videos(self, config: Dict[str, Any], published_after: str, published_before: Optional[str] = None) -> List[Dict[str, Any]]:
-        """从指定频道获取视频"""
+        """从指定频道获取视频（多频道按轮转推进，保证每个频道都会被轮到）"""
         all_videos = []
-        channel_ids = [ch.strip() for ch in config['channel_ids'].split(',') if ch.strip()]
-        
-        # 实现请求速率限制
-        request_count = 0
-        max_requests = config.get('rate_limit_requests', 4)
-        # 使用调度间隔作为时间窗口（转换为秒）
-        request_window = config.get('schedule_interval', 120) * 60
-        
-        # 根据频道模式调整获取策略
+        channel_ids = parse_channel_ids(config.get('channel_ids'))
+        if not channel_ids:
+            logger.error("频道列表为空或无法解析出合法频道ID，本轮跳过")
+            return all_videos
+
+        config_id = config.get('id') or config.get('config_id')
         channel_mode = config.get('channel_mode', 'latest')
-        logger.info(f"开始处理 {len(channel_ids)} 个频道，模式: {channel_mode}，请求限制: {max_requests}/{config.get('schedule_interval', 120)}分钟")
-        
+        schedule_interval = config.get('schedule_interval', 120)
+
+        # rate_limit_requests 同时被 run_monitor 当作「每轮最多入队任务数」，
+        # 所以绝不能再用它直接截断频道循环（那会让频道2/3 永远排不上）。
+        # 这里换算成「本轮最多处理几个频道」，并用持久化轮转游标保证公平。
+        per_channel_cost = 2 if channel_mode == 'search' else 3
+        budget = max(int(config.get('rate_limit_requests') or 0), 1)
+        channels_this_run = min(max(1, budget // per_channel_cost), len(channel_ids))
+
+        start_index = self._get_channel_rotation(config_id, len(channel_ids))
+        ordered = channel_ids[start_index:] + channel_ids[:start_index]
+        selected = ordered[:channels_this_run]
+
+        logger.info(
+            f"开始处理 {len(selected)}/{len(channel_ids)} 个频道，模式: {channel_mode}，"
+            f"轮转起点: {start_index}，请求预算: {budget}/{schedule_interval}分钟"
+        )
+
         had_error = False
-        for i, channel_id in enumerate(channel_ids, 1):
-            if request_count >= max_requests:
-                logger.warning(f"达到请求限制 {max_requests}/{config.get('schedule_interval', 120)}分钟，跳过剩余 {len(channel_ids) - i + 1} 个频道")
-                break
-                
+        request_count = 0
+        processed = 0
+        for i, channel_id in enumerate(selected, 1):
             try:
-                logger.info(f"处理频道 {i}/{len(channel_ids)}: {channel_id}")
-                
+                logger.info(f"处理频道 {i}/{len(selected)}（轮转序 {start_index + i}）: {channel_id}")
                 if channel_mode == 'search':
                     # 频道内搜索模式
                     videos = self._fetch_channel_search_videos(channel_id, config, published_after, published_before)
@@ -1302,23 +1381,50 @@ class YouTubeMonitor:
                     # 历史搬运和最新跟进模式都使用播放列表方式
                     videos = self._fetch_channel_playlist_videos(channel_id, config, published_after, published_before)
                     request_count += 3  # 频道信息 + 播放列表 + 视频详情
-                
                 all_videos.extend(videos)
+                processed += 1
                 logger.info(f"频道 {channel_id} 获取到 {len(videos)} 个视频")
-                
-                # 简单的速率限制
-                if request_count >= max_requests:
-                    break
-                    
             except Exception as e:
                 logger.error(f"获取频道 {channel_id} 视频失败: {str(e)}")
                 had_error = True
                 continue
-        
-        logger.info(f"频道视频获取完成，总计 {len(all_videos)} 个视频，使用了 {request_count} 个API请求")
+
+        self._last_fetched_channels = list(selected)
+
+        if processed and channel_mode != 'historical':
+            # 非历史模式：每轮从下一个频道接着抓，保证多频道都跟得上。
+            # 历史搬运模式相反——要「吃完一个频道再吃下一个」，游标由
+            # run_monitor 在确认该频道已无新增后推进（见 _advance_channel_if_exhausted）。
+            self._set_channel_rotation(config_id, (start_index + processed) % len(channel_ids))
+
+        logger.info(f"频道视频获取完成，本轮 {processed}/{len(selected)} 个频道、共 {len(all_videos)} 个视频，估算 {request_count} 次API请求")
         # 记录本次获取是否出现错误，供上层决定是否更新last_run_time
         self._last_fetch_had_errors = self._last_fetch_had_errors or had_error
         return all_videos
+
+    def _advance_channel_if_exhausted(self, config, added_count) -> None:
+        """历史搬运：当前频道本轮 0 新增（已搬完）时才切到下一个频道。
+
+        多频道历史搬运希望「一个频道搬完再搬下一个」，而不是每轮轮转。
+        只在「本轮只抓了 1 个频道」且「该频道没有产出新视频」时推进游标，
+        抓取出错或还有新增时游标不动。
+        """
+        try:
+            config_id = config.get('id') or config.get('config_id')
+            channel_ids = parse_channel_ids(config.get('channel_ids'))
+            fetched = getattr(self, '_last_fetched_channels', None) or []
+            if not config_id or not channel_ids or len(fetched) != 1 or added_count > 0:
+                return
+            current = self._get_channel_rotation(config_id, len(channel_ids))
+            if channel_ids[current] != fetched[0]:
+                return
+            next_index = (current + 1) % len(channel_ids)
+            self._set_channel_rotation(config_id, next_index)
+            logger.info(
+                f"频道 {fetched[0]} 本轮无新增（已搬完），切换到下一个频道: {channel_ids[next_index]}"
+            )
+        except Exception as e:
+            logger.warning(f"推进频道游标失败: {e}")
     
     def _fetch_channel_search_videos(self, channel_id: str, config: Dict[str, Any], published_after: str, published_before: Optional[str] = None) -> List[Dict[str, Any]]:
         """在指定频道内搜索视频"""
@@ -1406,12 +1512,20 @@ class YouTubeMonitor:
             
             # 获取视频详细信息（带重试）
             logger.debug(f"准备执行频道视频详情请求，YouTube API 对象: {type(self.youtube)}")
-            videos_request = self.youtube.videos().list(
-                part='id,snippet,statistics,contentDetails,liveStreamingDetails',
-                id=','.join(video_ids)
-            )
-            logger.debug(f"频道视频详情请求已创建: {type(videos_request)}")
-            videos_response = self._execute_with_retry(videos_request, f'videos.list (channel {channel_id})')
+            # 同样受 videos.list 单次 50 个 id 的限制，分批请求
+            videos_items = []
+            for offset in range(0, len(video_ids), 50):
+                batch_ids = video_ids[offset:offset + 50]
+                videos_request = self.youtube.videos().list(
+                    part='id,snippet,statistics,contentDetails,liveStreamingDetails',
+                    id=','.join(batch_ids)
+                )
+                videos_response = self._execute_with_retry(
+                    videos_request,
+                    f'videos.list (channel {channel_id}, {offset // 50 + 1}/{(len(video_ids) + 49) // 50})'
+                )
+                videos_items.extend((videos_response or {}).get('items', []))
+            videos_response = {'items': videos_items}
             
             # 添加调试日志 - 检查频道视频响应
             logger.debug(f"频道视频响应类型: {type(videos_response)}, 值: {videos_response}")
@@ -1530,13 +1644,21 @@ class YouTubeMonitor:
             if self.youtube is None:
                 logger.error(f"频道 {channel_id} YouTube API 对象为 None")
                 return []
-            videos_request = self.youtube.videos().list(
-                part='id,snippet,statistics,contentDetails,liveStreamingDetails',
-                id=','.join(video_ids)
-            )
-            videos_response = self._execute_with_retry(videos_request, f'videos.list (channel {channel_id})')
-            
-            videos = videos_response['items']
+            # videos.list 单次最多 50 个 id，超过会被拒（HTTP 400 invalid filter parameter）。
+            # 历史频道动辄几百条，必须分批。
+            videos = []
+            for offset in range(0, len(video_ids), 50):
+                batch_ids = video_ids[offset:offset + 50]
+                videos_request = self.youtube.videos().list(
+                    part='id,snippet,statistics,contentDetails,liveStreamingDetails',
+                    id=','.join(batch_ids)
+                )
+                videos_response = self._execute_with_retry(
+                    videos_request,
+                    f'videos.list (channel {channel_id}, {offset // 50 + 1}/{(len(video_ids) + 49) // 50})'
+                )
+                videos.extend(videos_response.get('items', []))
+            logger.info(f"频道 {channel_id} 视频详情分批获取完成: {len(videos)} 条")
             
             # 历史搬运模式需要按时间正序排列（从最老到最新）
             channel_mode = config.get('channel_mode', 'latest')
@@ -1865,13 +1987,13 @@ class YouTubeMonitor:
         
         # 检查频道ID过滤
         if config['exclude_channel_ids']:
-            exclude_channels = [ch.strip() for ch in config['exclude_channel_ids'].split(',')]
+            exclude_channels = parse_channel_ids(config['exclude_channel_ids'])
             if video_info['channel_id'] in exclude_channels:
                 return False
         
         # 检查指定频道（如果没有指定频道，则不限制）
-        if config['channel_ids'] and config['channel_ids'].strip():
-            include_channels = [ch.strip() for ch in config['channel_ids'].split(',') if ch.strip()]
+        if config['channel_ids'] and str(config['channel_ids']).strip():
+            include_channels = parse_channel_ids(config['channel_ids'])
             if include_channels and video_info['channel_id'] not in include_channels:
                 return False
         
@@ -2014,7 +2136,7 @@ class YouTubeMonitor:
         """将视频添加到任务队列"""
         try:
             video_url = f"https://www.youtube.com/watch?v={video_info['id']}"
-            task_id = add_task(video_url)
+            task_id = add_task(video_url, source='monitor')  # 监控产出不受手工任务限流影响
             
             if task_id:
                 logger.info(f"视频已添加到任务队列: {video_info['title']}, 任务ID: {task_id}")
@@ -2178,24 +2300,21 @@ class YouTubeMonitor:
             if not config:
                 return
             
-            current_offset = config.get('historical_offset', 0)
-            
-            # 更新偏移量
-            new_offset = current_offset + added_count
-            
+            # 进度以 monitor_history 里该配置已记录的视频数为准：
+            # 它天然覆盖全部频道，也不会因为某个频道本轮没被轮到而错乱。
             with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
+                total = conn.execute(
+                    'SELECT COUNT(*) FROM monitor_history WHERE config_id = ?', (config_id,)
+                ).fetchone()[0]
+                conn.execute(
                     'UPDATE monitor_configs SET historical_offset = ? WHERE id = ?',
-                    (new_offset, config_id)
+                    (total, config_id)
                 )
                 conn.commit()
             
-            logger.info(f"历史搬运偏移量更新为: {new_offset} (本次添加 {added_count} 个视频)")
-            
-            # 检查是否已经处理完所有视频
-            if new_offset >= len(all_filtered_videos):
-                logger.info(f"历史搬运已完成！总共处理了 {new_offset} 个视频")
+            logger.info(f"历史搬运进度：已记录 {total} 个视频（本轮新增 {added_count} 个）")
+            if all_filtered_videos and total >= len(all_filtered_videos):
+                logger.info(f"注意：当前候选集 {len(all_filtered_videos)} 个已全部处理过，本轮无新增")
                 
         except Exception as e:
             logger.error(f"更新历史搬运进度失败: {str(e)}")
