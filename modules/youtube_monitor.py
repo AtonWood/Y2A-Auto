@@ -941,7 +941,8 @@ class YouTubeMonitor:
             logger.error(f"删除监控配置失败，ID: {config_id}, 错误: {str(e)}")
             raise
     
-    _MONITOR_RUN_CLAIM_TTL_SECONDS = 6 * 60 * 60
+    # 运行锁 TTL：进程硬崩遗留的孤儿锁最长卡 4 小时（2026-12-17 按用户要求从 6 小时缩短）。
+    _MONITOR_RUN_CLAIM_TTL_SECONDS = 4 * 60 * 60
 
     def _claim_monitor_run(self, config_id):
         """原子获取配置运行锁，防止手动与调度任务并发执行。"""
@@ -1414,6 +1415,11 @@ class YouTubeMonitor:
             channel_ids = parse_channel_ids(config.get('channel_ids'))
             fetched = getattr(self, '_last_fetched_channels', None) or []
             if not config_id or not channel_ids or len(fetched) != 1 or added_count > 0:
+                return
+            # 抓取失败/配额跳过时本轮的「0 新增」不可信，不能当作已搬完切到下一个频道。
+            # 2026-12-16 21:04 playlistItems 404 就被误判「已搬完」，把游标白白轮走了。
+            if getattr(self, '_last_fetch_had_errors', False) or getattr(self, '_last_fetch_quota_skipped', False):
+                logger.info("本轮抓取有错误或配额跳过，不判定频道已搬完，游标保持不变")
                 return
             current = self._get_channel_rotation(config_id, len(channel_ids))
             if channel_ids[current] != fetched[0]:
