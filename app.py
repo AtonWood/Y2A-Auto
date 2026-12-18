@@ -3509,7 +3509,8 @@ def settings_test_cookiecloud():
     try:
         result = test_cookiecloud_youtube_sync(effective_config)
         message = (
-            f"CookieCloud 连接成功，已解析 {result['cookie_count']} 条 YouTube/Google Cookies，"
+            f"CookieCloud 连接成功，已解析 {result['cookie_count']} 条 YouTube/Google Cookies 与 "
+            f"{result.get('bilibili_cookie_count', 0)} 条 Bilibili Cookies，"
             f"当前使用 {result['crypto_type_used']} 算法。"
         )
         updated_at = _remember_cookiecloud_sync_result(True, message)
@@ -3551,9 +3552,15 @@ def settings_sync_cookiecloud():
 
     try:
         result = sync_cookiecloud_to_youtube_file(effective_config)
+        bili_part = (
+            f"；同时写入 {result['bilibili_cookie_count']} 条 Bilibili Cookies 到 "
+            f"{result['bilibili_output_path_display']}"
+            if result.get('bilibili_written')
+            else "；CookieCloud 中没有完整的 Bilibili 登录 Cookies，未覆盖本地 Bilibili Cookies 文件"
+        )
         message = (
             f"CookieCloud 已成功写入 {result['cookie_count']} 条 YouTube/Google Cookies 到 "
-            f"{result['output_path_display']}。"
+            f"{result['output_path_display']}{bili_part}。"
         )
         updated_at = _remember_cookiecloud_sync_result(True, message)
         return jsonify({
@@ -3562,6 +3569,7 @@ def settings_sync_cookiecloud():
             'cookie_count': result['cookie_count'],
             'crypto_type_used': result['crypto_type_used'],
             'output_path_display': result['output_path_display'],
+            'bilibili_cookie_count': result.get('bilibili_cookie_count', 0),
             'updated_at': updated_at,
             'status': 'success',
         })

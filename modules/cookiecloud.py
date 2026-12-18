@@ -23,12 +23,23 @@ SUPPORTED_CRYPTO_TYPES = (
 )
 DEFAULT_CRYPTO_TYPE = COOKIECLOUD_CRYPTO_AUTO
 DEFAULT_YOUTUBE_COOKIES_PATH = "cookies/yt_cookies.txt"
+DEFAULT_BILIBILI_COOKIES_PATH = "cookies/bili_cookies.json"
 DEFAULT_TIMEOUT = (5, 20)
 AES_BLOCK_SIZE_BITS = 128
 _YOUTUBE_ALLOWED_BASE_DOMAINS = (
     "youtube.com",
     "youtu.be",
     "google.com",
+)
+_BILIBILI_REQUIRED_COOKIE_NAMES = ("SESSDATA", "bili_jct", "DedeUserID")
+_BILIBILI_SORT_PRIORITY = (
+    "SESSDATA",
+    "bili_jct",
+    "DedeUserID",
+    "buvid3",
+    "buvid4",
+    "_uuid",
+    "DedeUserID__ckMd5",
 )
 
 
@@ -126,6 +137,9 @@ def validate_cookiecloud_settings(settings: dict[str, Any] | None, require_enabl
         "YOUTUBE_COOKIES_PATH": _coerce_text(
             normalized.get("YOUTUBE_COOKIES_PATH", DEFAULT_YOUTUBE_COOKIES_PATH)
         ) or DEFAULT_YOUTUBE_COOKIES_PATH,
+        "BILIBILI_COOKIES_PATH": _coerce_text(
+            normalized.get("BILIBILI_COOKIES_PATH", DEFAULT_BILIBILI_COOKIES_PATH)
+        ) or DEFAULT_BILIBILI_COOKIES_PATH,
     }
 
 
@@ -359,6 +373,14 @@ def _is_youtube_related_domain(domain: str) -> bool:
     return False
 
 
+def _is_bilibili_related_domain(domain: str) -> bool:
+    """只认 bilibili.com 及其子域；bilibili.cn / huasheng.cn / biligame.com 一律不认。"""
+    normalized = _sanitize_cookie_field(domain).lower().lstrip(".")
+    if not normalized:
+        return False
+    return normalized == "bilibili.com" or normalized.endswith(".bilibili.com")
+
+
 def _normalize_cookie_domain(domain: str, host_only: bool) -> tuple[str, str]:
     cleaned = _sanitize_cookie_field(domain).lstrip(".").lower()
     if not cleaned:
@@ -427,6 +449,65 @@ def build_youtube_netscape_cookies(cookie_payload: dict[str, Any]) -> tuple[str,
     return content, len(body)
 
 
+def build_bilibili_cookie_items(cookie_payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """从 CookieCloud 解密数据挑出 B 站登录 Cookies，供 cookies/bili_cookies.json 使用。
+
+    - 只要 bilibili.com 域的条目；name 或 value 为空的跳过。
+    - 同名去重：域名级 cookie（hostOnly=False）优先于 hostOnly 的 www 子域 cookie。
+    - 输出条目统一 domain=".bilibili.com"，path 取原 path 或 "/"。
+    - 去重后缺 SESSDATA / bili_jct / DedeUserID 任一返回 []（调用方跳过写文件，
+      避免用未登录的 cookies 覆盖本地还能用的文件）。
+    """
+    chosen: dict[str, dict[str, Any]] = {}
+    for bucket, item in _iter_cookie_items(cookie_payload):
+        domain = _sanitize_cookie_field(item.get("domain")) or _sanitize_cookie_field(bucket)
+        if not domain or not _is_bilibili_related_domain(domain):
+            continue
+
+        name = _sanitize_cookie_field(item.get("name"))
+        value = _sanitize_cookie_value(item.get("value", ""))
+        if not name or not value:
+            continue
+
+        host_only = _as_bool(item.get("hostOnly", False))
+        existing = chosen.get(name)
+        if existing is None:
+            chosen[name] = {
+                "value": value,
+                "path": _sanitize_cookie_field(item.get("path")) or "/",
+                "host_only": host_only,
+            }
+            continue
+        # 同名去重：域名级 cookie（hostOnly=False）优先于 hostOnly 的 www 子域 cookie
+        if existing["host_only"] and not host_only:
+            chosen[name] = {
+                "value": value,
+                "path": _sanitize_cookie_field(item.get("path")) or "/",
+                "host_only": host_only,
+            }
+
+    if any(required_name not in chosen for required_name in _BILIBILI_REQUIRED_COOKIE_NAMES):
+        return []
+
+    items: list[dict[str, Any]] = []
+    for name in chosen:
+        items.append({
+            "name": name,
+            "value": chosen[name]["value"],
+            "domain": ".bilibili.com",
+            "path": chosen[name]["path"],
+        })
+
+    def _sort_key(entry: dict[str, Any]) -> tuple[int, int, str]:
+        try:
+            return (0, _BILIBILI_SORT_PRIORITY.index(entry["name"]), "")
+        except ValueError:
+            return (1, 0, entry["name"])
+
+    items.sort(key=_sort_key)
+    return items
+
+
 def resolve_cookie_output_path(path_value: Any, default_relative_path: str = DEFAULT_YOUTUBE_COOKIES_PATH) -> str:
     raw_path = _coerce_text(path_value) or default_relative_path
     app_root = os.path.realpath(get_app_root_dir())
@@ -479,6 +560,7 @@ def test_cookiecloud_youtube_sync(
         "content": content,
         "cookie_count": cookie_count,
         "crypto_type_used": crypto_type_used,
+        "bilibili_cookie_count": len(build_bilibili_cookie_items(decrypted)),
     }
 
 
@@ -525,12 +607,34 @@ def sync_cookiecloud_to_youtube_file(
         default_relative_path=DEFAULT_YOUTUBE_COOKIES_PATH,
     )
     _write_cookie_file(target_path, content)
+
+    # 同一份解密数据里再挑 B 站登录 Cookies 写入 bilibili 上传器读取的 JSON 文件。
+    # 缺关键登录项时 build_bilibili_cookie_items 返回 []，这里跳过写文件，
+    # 避免用未登录的 cookies 覆盖本地还能用的文件。
+    bilibili_items = build_bilibili_cookie_items(decrypted)
+    bilibili_cookie_count = len(bilibili_items)
+    bilibili_written = False
+    bilibili_output_path_display = ""
+    if bilibili_items:
+        bilibili_target_path = resolve_cookie_output_path(
+            normalized.get("BILIBILI_COOKIES_PATH") or DEFAULT_BILIBILI_COOKIES_PATH,
+            default_relative_path=DEFAULT_BILIBILI_COOKIES_PATH,
+        )
+        _write_cookie_file(
+            bilibili_target_path,
+            json.dumps(bilibili_items, ensure_ascii=False, indent=2) + "\n",
+        )
+        bilibili_written = True
+        bilibili_output_path_display = make_display_path(bilibili_target_path)
     return {
         "content": content,
         "cookie_count": cookie_count,
         "crypto_type_used": crypto_type_used,
         "output_path": target_path,
         "output_path_display": make_display_path(target_path),
+        "bilibili_cookie_count": bilibili_cookie_count,
+        "bilibili_written": bilibili_written,
+        "bilibili_output_path_display": bilibili_output_path_display,
     }
 
 

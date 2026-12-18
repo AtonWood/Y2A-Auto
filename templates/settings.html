@@ -483,7 +483,7 @@
                                             <div class="settings-card-header">
                                                 <div>
                                                     <span class="section-eyebrow">可选同步</span>
-                                                    <h4>CookieCloud（YouTube）</h4>
+                                                    <h4>CookieCloud（YouTube / Bilibili）</h4>
                                                 </div>
                                                 <span class="settings-status-badge {{ 'is-success' if config.get('COOKIECLOUD_ENABLED', False) else 'is-neutral' }}">
                                                     {{ '已启用' if config.get('COOKIECLOUD_ENABLED', False) else '未启用' }}
@@ -492,11 +492,11 @@
                                             <div class="settings-card-body">
                                                 <div class="alert alert-info mb-3">
                                                     <i class="bi bi-info-circle"></i>
-                                                    当前首版仅支持从 CookieCloud 拉取 YouTube / Google 相关 Cookies。<strong>“测试连接”只会联网校验并在内存中解析，不会写本地文件；“立即拉取一次”才会把结果写入上方的 YouTube Cookies 文件路径。</strong> 按钮会直接使用当前表单里的值，不必先保存设置。
+                                                    支持从 CookieCloud 拉取 YouTube / Google 与 Bilibili 相关 Cookies。<strong>“测试连接”只会联网校验并在内存中解析，不会写本地文件；“立即拉取一次”才会把结果写入上方的 YouTube Cookies 文件路径。</strong> 按钮会直接使用当前表单里的值，不必先保存设置。
                                                 </div>
                                                 <label class="checkbox-label mb-3">
                                                     <input type="checkbox" id="cookiecloud-enabled" name="COOKIECLOUD_ENABLED" {% if config.get('COOKIECLOUD_ENABLED', False) %}checked{% endif %}>
-                                                    启用 CookieCloud 作为可选 YouTube Cookies 来源
+                                                    启用 CookieCloud 作为可选 YouTube / Bilibili Cookies 来源
                                                 </label>
                                                 <div class="row g-3">
                                                     <div class="col-md-6">
@@ -536,7 +536,7 @@
                                                 </div>
                                                 <label class="checkbox-label mb-3">
                                                     <input type="checkbox" id="cookiecloud-allow-plaintext-export" name="COOKIECLOUD_ALLOW_PLAINTEXT_EXPORT" {% if config.get('COOKIECLOUD_ALLOW_PLAINTEXT_EXPORT', False) %}checked{% endif %}>
-                                                    允许明文导出到本地 YouTube Cookies 文件
+                                                    允许明文导出到本地 YouTube / Bilibili Cookies 文件
                                                 </label>
                                                 <p class="help-text mb-0">不开启也可以使用 CookieCloud 的“测试连接”，只是不会把结果写入本地文件；此时下载任务仍会继续读取现有的 YouTube Cookies 文件。开启后会将解密后的 Cookies 以明文写入上方路径，请仅在受信任的本机上使用。</p>
                                                 <div class="settings-inline-actions mt-3">
@@ -546,7 +546,7 @@
                                                     <button type="button" class="btn btn-outline-success" id="cookiecloud-sync-btn">
                                                         <i class="bi bi-cloud-download"></i> 立即拉取一次
                                                     </button>
-                                                    <span class="help-text" id="cookiecloud-status-text">启用后可先用“测试连接”校验配置；如需写入本地 YouTube Cookies 文件，再开启明文导出并执行“立即拉取一次”。</span>
+                                                    <span class="help-text" id="cookiecloud-status-text">启用后可先用“测试连接”校验配置；如需写入本地 Cookies 文件，再开启明文导出并执行“立即拉取一次”。</span>
                                                 </div>
                                                 <div class="form-text mt-3" id="cookiecloud-last-sync-text">
                                                     {% if config.get('COOKIECLOUD_LAST_SYNC_AT', '') %}
@@ -3231,7 +3231,7 @@ document.addEventListener('DOMContentLoaded', function () {
         const exportAllowed = isCookieCloudPlaintextExportAllowed();
         setCookieCloudBusy(false);
         if (!enabled) {
-            setCookieCloudStatus('启用后可先用“测试连接”校验配置；如需写入本地 YouTube Cookies 文件，再开启明文导出并执行“立即拉取一次”。', 'neutral');
+            setCookieCloudStatus('启用后可先用“测试连接”校验配置；如需写入本地 Cookies 文件，再开启明文导出并执行“立即拉取一次”。', 'neutral');
             return;
         }
         if (!exportAllowed) {
